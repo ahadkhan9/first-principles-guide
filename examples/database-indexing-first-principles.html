@@ -1,0 +1,1441 @@
+<!DOCTYPE html>
+<!-- docs-meta
+title: Database Indexing & B-Trees, from Disk Up
+date: 2026-12-02
+kind: guide
+themes: [databases, storage, backend]
+-->
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="Your WHERE clause feels like a hash lookup at 10,000 rows and stalls the whole database at 10 million because disks don’t read rows—they read 8 KB pages.">
+<title>Database Indexing &amp; B-Trees, from Disk Up</title>
+<style>
+:root {
+  --ivory:    #FAF9F5;
+  --paper:    #FFFFFF;
+  --g50:      #F7F6F1;
+  --g100:     #F0EEE6;
+  --g200:     #E6E3DA;
+  --g300:     #D1CFC5;
+  --g500:     #87867F;
+  --g700:     #3D3D3A;
+  --slate:    #141413;
+
+  --clay:     #D97757;
+  --clay-d:   #B85C3E;
+  --clay-bg:  #FDF3EE;
+  --olive:    #788C5D;
+  --olive-bg: #EFF5EB;
+  --olive-tx: #355427;
+  --rust:     #B04A3F;
+  --rust-bg:  #FDECEB;
+  --rust-tx:  #8F2D23;
+  --oat:      #E3DACC;
+  --sky:      #5A7D9A;
+  --sky-bg:   #EEF4F8;
+  --amber-bg: #FFF6E6;
+  --amber-tx: #8F5200;
+
+  --serif: ui-serif, Georgia, "Times New Roman", Times, serif;
+  --sans:  system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  --mono:  ui-monospace, "SF Mono", Menlo, Monaco, Consolas, monospace;
+}
+
+[data-theme="dark"] {
+  --ivory:    #161614;
+  --paper:    #1E1E1B;
+  --g50:      #22221F;
+  --g100:     #272723;
+  --g200:     #32322D;
+  --g300:     #3F3F39;
+  --g500:     #9C9A91;
+  --g700:     #D8D6CE;
+  --slate:    #F4F2EA;
+
+  --clay:     #E08567;
+  --clay-d:   #EC9C82;
+  --clay-bg:  #2E221D;
+  --olive:    #93A976;
+  --olive-bg: #20291D;
+  --olive-tx: #B2CC95;
+  --rust:     #D46D62;
+  --rust-bg:  #301F1D;
+  --rust-tx:  #F0988E;
+  --oat:      #332F28;
+  --sky:      #86ACC9;
+  --sky-bg:   #1D2730;
+  --amber-bg: #2E2618;
+  --amber-tx: #E6B56A;
+}
+
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html { scroll-behavior: smooth; }
+
+body {
+  background: var(--ivory);
+  color: var(--g700);
+  font-family: var(--sans);
+  font-size: 16px;
+  line-height: 1.7;
+  -webkit-font-smoothing: antialiased;
+  padding: 0 24px 112px;
+}
+
+/* ── Top Reading Progress Bar ───────────────────────── */
+#progress {
+  position: fixed;
+  top: 0;
+  left: 0;
+  height: 3px;
+  width: 0%;
+  background: var(--clay);
+  z-index: 100;
+  transition: width 80ms linear;
+}
+
+/* ── Page Shell: Sticky Left TOC + Editorial Column ─── */
+.layout {
+  max-width: 1040px;
+  margin: 0 auto;
+  padding-top: 56px;
+  display: grid;
+  grid-template-columns: 220px minmax(0, 720px);
+  gap: 56px;
+  align-items: start;
+}
+
+@media (max-width: 960px) {
+  .layout {
+    grid-template-columns: 1fr;
+    gap: 24px;
+    padding-top: 32px;
+  }
+}
+
+/* ── Left Rail (Sticky TOC) ─────────────────────────── */
+.toc {
+  position: sticky;
+  top: 36px;
+  font-size: 13px;
+}
+
+.toc-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 14px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--g200);
+}
+
+.toc-label {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--g500);
+}
+
+.theme-btn {
+  font-family: var(--mono);
+  font-size: 11px;
+  background: var(--paper);
+  color: var(--g700);
+  border: 1px solid var(--g300);
+  border-radius: 6px;
+  padding: 4px 8px;
+  cursor: pointer;
+  transition: border-color 0.15s ease, color 0.15s ease;
+}
+.theme-btn:hover { border-color: var(--clay); color: var(--clay-d); }
+
+.toc ol {
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.toc a {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  text-decoration: none;
+  color: var(--g500);
+  padding: 6px 8px;
+  border-left: 2px solid transparent;
+  border-radius: 0 6px 6px 0;
+  line-height: 1.35;
+  transition: color 0.15s ease, border-color 0.15s ease, background 0.15s ease;
+}
+
+.toc a .num {
+  font-family: var(--mono);
+  font-size: 11px;
+  opacity: 0.7;
+  flex-shrink: 0;
+}
+
+.toc a:hover { color: var(--slate); background: var(--g100); }
+.toc a.active {
+  color: var(--slate);
+  font-weight: 500;
+  border-left-color: var(--clay);
+  background: var(--g100);
+}
+.toc a.active .num { color: var(--clay); opacity: 1; }
+
+@media (max-width: 960px) {
+  .toc {
+    position: static;
+    background: var(--paper);
+    border: 1px solid var(--g300);
+    border-radius: 12px;
+    padding: 16px 18px;
+  }
+  .toc ol {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+    gap: 4px 12px;
+  }
+  .toc a { border-left: none; border-radius: 6px; padding: 5px 8px; }
+}
+
+/* ── Editorial Header ───────────────────────────────── */
+main { min-width: 0; overflow-x: clip; }
+
+.eyebrow {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--g500);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 14px;
+}
+.eyebrow::before {
+  content: "";
+  width: 24px;
+  height: 1.5px;
+  background: var(--clay);
+}
+
+h1 {
+  font-family: var(--serif);
+  font-weight: 500;
+  font-size: clamp(32px, 4.5vw, 44px);
+  line-height: 1.12;
+  letter-spacing: -0.015em;
+  color: var(--slate);
+  margin-bottom: 18px;
+}
+h1 em { font-style: italic; color: var(--clay); }
+
+.lede {
+  font-size: 17.5px;
+  line-height: 1.6;
+  color: var(--g700);
+  margin-bottom: 20px;
+}
+
+.meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 18px;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--g500);
+  padding-bottom: 28px;
+  border-bottom: 1px solid var(--g200);
+  margin-bottom: 40px;
+}
+
+/* ── Section & Prose Typography ─────────────────────── */
+section {
+  margin-bottom: 60px;
+  scroll-margin-top: 32px;
+}
+
+.sec-kicker {
+  font-family: var(--mono);
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--clay);
+  margin-bottom: 6px;
+}
+
+h2 {
+  font-family: var(--serif);
+  font-weight: 500;
+  font-size: 27px;
+  line-height: 1.22;
+  letter-spacing: -0.01em;
+  color: var(--slate);
+  margin-bottom: 18px;
+}
+
+h3 {
+  font-family: var(--serif);
+  font-weight: 500;
+  font-size: 20px;
+  line-height: 1.3;
+  color: var(--slate);
+  margin: 28px 0 10px;
+}
+
+p { margin-bottom: 16px; }
+p:last-child { margin-bottom: 0; }
+strong { color: var(--slate); font-weight: 600; }
+
+a { color: var(--clay-d); text-decoration-thickness: 1.5px; text-underline-offset: 2px; }
+a:hover { color: var(--clay); }
+
+code {
+  font-family: var(--mono);
+  font-size: 0.86em;
+  background: var(--g100);
+  color: var(--slate);
+  border: 1px solid var(--g200);
+  border-radius: 5px;
+  padding: 1px 5px;
+}
+
+ul.clean, ol.clean {
+  margin: 14px 0 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+ul.clean { list-style: none; }
+ul.clean li {
+  padding-left: 18px;
+  position: relative;
+}
+ul.clean li::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 11px;
+  width: 7px;
+  height: 2px;
+  background: var(--clay);
+}
+ol.clean {
+  padding-left: 22px;
+}
+
+/* ── Callouts & Mental-Model Notes ──────────────────── */
+.note {
+  background: var(--paper);
+  border: 1px solid var(--g300);
+  border-left: 3.5px solid var(--clay);
+  border-radius: 0 10px 10px 0;
+  padding: 16px 20px;
+  margin: 22px 0;
+  font-size: 15px;
+}
+.note.warn { border-left-color: var(--rust); background: var(--rust-bg); }
+.note.tip  { border-left-color: var(--olive); background: var(--olive-bg); }
+.note .note-title {
+  font-family: var(--mono);
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--clay);
+  margin-bottom: 6px;
+  font-weight: 600;
+}
+.note.warn .note-title { color: var(--rust-tx); }
+.note.tip  .note-title { color: var(--olive-tx); }
+
+/* ── Static SVG Figure Cards (Julia Evans Style) ────── */
+figure.diagram {
+  background: var(--paper);
+  border: 1.5px solid var(--g300);
+  border-radius: 14px;
+  padding: 20px 20px 16px;
+  margin: 26px 0;
+}
+
+figure.diagram .fig-label {
+  font-family: var(--mono);
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--g500);
+  margin-bottom: 12px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+}
+
+figure.diagram svg {
+  width: 100%;
+  height: auto;
+  display: block;
+  overflow: visible;
+}
+
+figure.diagram figcaption {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--g200);
+  font-size: 13.5px;
+  line-height: 1.5;
+  color: var(--g500);
+}
+
+/* ── Annotated Wire & Standard Code Blocks ──────────── */
+.wire-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 16px;
+  margin: 22px 0;
+}
+
+.code-card {
+  background: var(--paper);
+  border: 1.5px solid var(--g300);
+  border-radius: 12px;
+  overflow: hidden;
+  margin: 20px 0;
+}
+.wire-grid .code-card { margin: 0; }
+
+.code-head {
+  background: var(--g100);
+  border-bottom: 1px solid var(--g200);
+  padding: 9px 14px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+
+.code-title {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--slate);
+  min-width: 0;
+  overflow-wrap: break-word;
+}
+
+.copy-btn {
+  font-family: var(--mono);
+  font-size: 11px;
+  background: var(--paper);
+  color: var(--g700);
+  border: 1px solid var(--g300);
+  border-radius: 6px;
+  padding: 3px 9px;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+.copy-btn:hover { border-color: var(--clay); color: var(--clay-d); }
+.copy-btn.copied {
+  background: var(--olive);
+  border-color: var(--olive);
+  color: #FFFFFF;
+}
+
+.wire-body {
+  padding: 14px 16px;
+}
+
+.code-pre {
+  margin: 0;
+  padding: 14px 16px;
+  overflow-x: auto;
+  font-family: var(--mono);
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--slate);
+  background: var(--paper);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.code-pre code {
+  background: none;
+  border: none;
+  padding: 0;
+  font-size: inherit;
+  color: inherit;
+}
+
+.wire-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1.35fr) minmax(0, 0.85fr);
+  gap: 14px;
+  align-items: start;
+  padding: 4px 0;
+}
+@media (max-width: 720px) {
+  .wire-row { grid-template-columns: 1fr; gap: 4px; padding: 8px 0; border-bottom: 1px dashed var(--g200); }
+  .wire-row:last-child { border-bottom: none; }
+}
+
+.wire-code {
+  font-family: var(--mono);
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--slate);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  min-width: 0;
+}
+.wire-code .hl-verb { color: var(--clay); font-weight: 700; }
+.wire-code .hl-ok   { color: var(--olive-tx); font-weight: 700; }
+.wire-code .hl-err  { color: var(--rust-tx); font-weight: 700; }
+.wire-code .hl-hdr  { color: var(--sky); }
+.wire-code .hl-sep  { color: var(--g500); font-style: italic; }
+
+.wire-ann {
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--g500);
+  border-left: 2px solid var(--g200);
+  padding-left: 10px;
+  min-width: 0;
+  overflow-wrap: break-word;
+}
+@media (max-width: 720px) {
+  .wire-ann { border-left: none; padding-left: 0; }
+}
+
+.wire-gap {
+  height: 8px;
+}
+
+/* ── Constraints / Concept Cards Grid ───────────────── */
+.constraints {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+  margin: 22px 0;
+}
+@media (max-width: 640px) { .constraints { grid-template-columns: 1fr; } }
+
+.c-card {
+  background: var(--paper);
+  border: 1px solid var(--g300);
+  border-radius: 10px;
+  padding: 15px 16px;
+}
+.c-card .c-num {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--clay);
+  margin-bottom: 4px;
+}
+.c-card .c-name {
+  font-family: var(--serif);
+  font-size: 17px;
+  color: var(--slate);
+  margin-bottom: 6px;
+}
+.c-card p {
+  font-size: 14px;
+  line-height: 1.55;
+  margin: 0;
+}
+
+/* ── Tables & Badges ────────────────────────────────── */
+.table-wrap {
+  background: var(--paper);
+  border: 1.5px solid var(--g300);
+  border-radius: 12px;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  margin: 22px 0;
+}
+
+table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 14px;
+}
+table.wide {
+  min-width: 600px;
+}
+th, td {
+  text-align: left;
+  padding: 11px 14px;
+  border-bottom: 1px solid var(--g200);
+  vertical-align: top;
+}
+tr:last-child td { border-bottom: none; }
+th {
+  background: var(--g100);
+  font-family: var(--mono);
+  font-size: 11px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--g500);
+  font-weight: 600;
+}
+
+.badge {
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  display: inline-block;
+  white-space: nowrap;
+}
+.b-yes { background: var(--olive-bg); color: var(--olive-tx); }
+.b-no  { background: var(--rust-bg); color: var(--rust-tx); }
+.b-mid { background: var(--amber-bg); color: var(--amber-tx); }
+.b-neu { background: var(--g100); color: var(--g700); }
+
+/* ── Comparison Pair Cards ──────────────────────────── */
+.pair-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+  margin: 22px 0;
+}
+@media (max-width: 640px) { .pair-grid { grid-template-columns: 1fr; } }
+
+.pair-card {
+  background: var(--paper);
+  border: 1px solid var(--g300);
+  border-radius: 10px;
+  padding: 15px 16px;
+}
+.pair-card .pair-head {
+  font-family: var(--mono);
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--slate);
+  margin-bottom: 8px;
+}
+.pair-card .pair-head span { color: var(--clay); }
+.pair-card p { font-size: 14px; line-height: 1.55; margin-bottom: 8px; }
+.pair-card p:last-child { margin-bottom: 0; }
+
+/* ── Layer Breakdown Rows ───────────────────────────── */
+.layers {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin: 22px 0;
+}
+.layer {
+  background: var(--paper);
+  border: 1px solid var(--g300);
+  border-radius: 10px;
+  padding: 14px 16px;
+  display: grid;
+  grid-template-columns: 150px minmax(0, 1fr);
+  gap: 14px;
+  align-items: baseline;
+}
+@media (max-width: 640px) { .layer { grid-template-columns: 1fr; gap: 4px; } }
+.layer-name {
+  font-family: var(--mono);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--slate);
+}
+.layer-role { font-size: 14.5px; line-height: 1.55; }
+
+/* ── Trace Cards (Stacked: Monospace + Badge, Note Below) ── */
+.trace-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin: 22px 0;
+}
+.trace-card {
+  background: var(--paper);
+  border: 1px solid var(--g300);
+  border-radius: 10px;
+  padding: 14px 16px;
+}
+.trace-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 8px;
+}
+.trace-input {
+  font-family: var(--mono);
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--slate);
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.trace-body {
+  font-size: 14px;
+  line-height: 1.55;
+  color: var(--g700);
+}
+
+/* ── Two-Column Before / After Compare Grid ─────────── */
+.compare-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+  margin: 22px 0;
+}
+@media (max-width: 680px) { .compare-grid { grid-template-columns: 1fr; } }
+.cmp-card {
+  background: var(--paper);
+  border: 1.5px solid var(--g300);
+  border-radius: 12px;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+.cmp-card.tone-rust  { border-color: var(--rust); }
+.cmp-card.tone-olive { border-color: var(--olive); }
+.cmp-card.tone-clay  { border-color: var(--clay); }
+.cmp-card.tone-sky   { border-color: var(--sky); }
+.cmp-head {
+  background: var(--g100);
+  border-bottom: 1px solid var(--g200);
+  padding: 10px 14px;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  color: var(--slate);
+}
+.cmp-card.tone-rust  .cmp-head { background: var(--rust-bg); color: var(--rust-tx); border-bottom-color: var(--rust); }
+.cmp-card.tone-olive .cmp-head { background: var(--olive-bg); color: var(--olive-tx); border-bottom-color: var(--olive); }
+.cmp-card.tone-clay  .cmp-head { background: var(--clay-bg); color: var(--clay-d); border-bottom-color: var(--clay); }
+.cmp-card.tone-sky   .cmp-head { background: var(--sky-bg); color: var(--slate); border-bottom-color: var(--sky); }
+.cmp-body {
+  padding: 14px 16px;
+  font-size: 14px;
+  line-height: 1.55;
+}
+.cmp-body p { margin-bottom: 10px; }
+.cmp-body p:last-child { margin-bottom: 0; }
+
+/* ── Numbered Walkthrough Steps ─────────────────────── */
+.step-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin: 22px 0;
+}
+.step-card {
+  background: var(--paper);
+  border: 1px solid var(--g300);
+  border-radius: 10px;
+  padding: 14px 16px;
+  display: grid;
+  grid-template-columns: 36px minmax(0, 1fr);
+  gap: 14px;
+  align-items: start;
+}
+.step-num {
+  width: 30px;
+  height: 30px;
+  border-radius: 999px;
+  background: var(--clay-bg);
+  border: 1px solid var(--clay);
+  color: var(--clay-d);
+  font-family: var(--mono);
+  font-size: 12px;
+  font-weight: 700;
+  display: grid;
+  place-items: center;
+}
+.step-title {
+  font-family: var(--serif);
+  font-size: 17px;
+  color: var(--slate);
+  margin-bottom: 4px;
+}
+.step-body {
+  font-size: 14.5px;
+  line-height: 1.55;
+}
+
+/* ── TL;DR Summary Strip ────────────────────────────── */
+.tldr {
+  background: var(--g100);
+  border: 1.5px solid var(--g300);
+  border-radius: 12px;
+  padding: 16px 18px;
+  margin: 22px 0;
+  font-size: 15px;
+}
+.tldr-label {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--clay);
+  font-weight: 700;
+  margin-bottom: 6px;
+}
+
+/* ── Mobile Layout Polish (<640px) ──────────────────── */
+@media (max-width: 640px) {
+  body { padding: 0 16px 80px; font-size: 15.5px; }
+  .toc { padding: 14px; }
+  figure.diagram { padding: 14px 12px 12px; }
+  figure.diagram .fig-label { flex-wrap: wrap; gap: 4px 12px; }
+  .trace-top { flex-wrap: wrap; }
+}
+
+/* ── Footer ─────────────────────────────────────────── */
+footer.endnote {
+  margin-top: 56px;
+  padding-top: 24px;
+  border-top: 1px solid var(--g200);
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 14px;
+  font-size: 13.5px;
+  color: var(--g500);
+}
+
+/* ── Print Cleanliness ──────────────────────────────── */
+@media print {
+  body { background: #fff; color: #141413; padding: 0; }
+  #progress, .toc, .copy-btn, .theme-btn { display: none !important; }
+  .layout { display: block; padding-top: 0; }
+  figure.diagram, .code-card, .c-card, .pair-card, .layer { break-inside: avoid; }
+}
+
+</style>
+</head>
+<body>
+
+<div id="progress" aria-hidden="true"></div>
+
+<div class="layout">
+  <aside class="toc" aria-label="Table of contents">
+    <div class="toc-head">
+      <span class="toc-label">On this page</span>
+      <button class="theme-btn" id="themeBtn" type="button" aria-label="Toggle dark theme">Dark</button>
+    </div>
+    <ol>
+      <li><a href="#pages-and-heaps"><span class="num">01</span><span>Your Query Reads Pages, Not Rows</span></a></li>
+      <li><a href="#why-b-trees"><span class="num">02</span><span>Why Databases Don't Use Binary Trees on Disk</span></a></li>
+      <li><a href="#btree-internals"><span class="num">03</span><span>B-Tree vs. B+Tree and Page Splits</span></a></li>
+      <li><a href="#covering-indexes"><span class="num">04</span><span>Heap Fetches, Covering Indexes, and Clustered Tables</span></a></li>
+      <li><a href="#composite-indexes"><span class="num">05</span><span>Composite Indexes and the Leftmost Prefix</span></a></li>
+      <li><a href="#tradeoffs"><span class="num">06</span><span>Write Amplification, Bloat, and Other Trees</span></a></li>
+    </ol>
+  </aside>
+
+  <main>
+    <header>
+      <div class="eyebrow">First-Principles Guide · Storage &amp; Databases</div>
+      <h1>Database Indexing &amp; B-Trees, <em>from Disk Up</em></h1>
+      <p class="lede">Your WHERE clause feels like a hash lookup at 10,000 rows and stalls the whole database at 10 million because disks don't read rows—they read 8 KB pages.</p>
+      <div class="meta">
+        <span>~10 min read</span>
+        <span>&#183;</span>
+        <span>6 sections &#183; 5 diagrams</span>
+        <span>&#183;</span>
+        <span>2026-12-02</span>
+      </div>
+    </header>
+    <section id="pages-and-heaps">
+      <div class="sec-kicker">01 · The Illusion</div>
+      <h2>Your Query Reads Pages, Not Rows</h2>
+
+      <p>You run <code>SELECT id, plan FROM users WHERE email = 'ada@acme.io'</code> in staging and Postgres replies in 1.4 milliseconds. It feels like looking up a key in an in-memory Python <code>dict</code>.</p>
+
+      <p>Six months later, that table hits 15 million rows. Someone ships an admin filter on <code>WHERE signup_source = 'referral'</code>, and one query stalls four API workers for six seconds while disk read IOPS pin at 100%.</p>
+
+      <p>What changed isn't your SQL—it's the physical layout of the table. Relational engines like Postgres and InnoDB don't store rows in an indexed array; they append rows into an unsorted <strong>heap file</strong> sliced into fixed <strong>8 KB pages</strong> (16 KB in InnoDB).</p>
+
+      <p>Even when your query wants one 80-byte user row, the storage engine cannot fetch 80 bytes from an SSD. It asks the OS for the whole 8 KB page, loads it into an in-memory <strong>buffer pool</strong>, and scans the page's slot array in RAM. Without an index, finding one matching row means loading every page in the heap file from first to last.</p>
+
+      <div class="code-card">
+        <div class="code-head">
+          <span class="code-title">Postgres EXPLAIN (ANALYZE, BUFFERS) — Unindexed Heap Scan</span>
+          <button class="copy-btn" type="button" data-copy="EXPLAIN (ANALYZE, BUFFERS) SELECT id, plan FROM users WHERE signup_source = 'referral';
+      Seq Scan on users  (cost=0.00..312450.00 rows=412 width=24)
+        Filter: (signup_source = 'referral')
+        Rows Removed by Filter: 14999588
+        Buffers: shared hit=1240 read=161210
+      Execution Time: 5842.19 ms">Copy</button>
+        </div>
+        <div class="wire-body">
+          <div class="wire-row">
+            <div class="wire-code">EXPLAIN (ANALYZE, BUFFERS) SELECT id, plan FROM users WHERE signup_source = 'referral';</div>
+            <div class="wire-ann">15M-row table, no index</div>
+          </div>
+          <div class="wire-row">
+            <div class="wire-code">Seq Scan on users  (cost=0.00..312450.00 rows=412 width=24)</div>
+            <div class="wire-ann">Scans every heap page sequentially</div>
+          </div>
+          <div class="wire-row">
+            <div class="wire-code">  Filter: (signup_source = 'referral')</div>
+            <div class="wire-ann">Evaluates predicate in CPU per tuple</div>
+          </div>
+          <div class="wire-row">
+            <div class="wire-code">  Rows Removed by Filter: 14999588</div>
+            <div class="wire-ann">99.997% of inspected rows thrown away</div>
+          </div>
+          <div class="wire-row">
+            <div class="wire-code">  Buffers: shared hit=1240 read=161210</div>
+            <div class="wire-ann">162,450 x 8 KB pages touched (~1.27 GB)</div>
+          </div>
+          <div class="wire-row">
+            <div class="wire-code">Execution Time: 5842.19 ms</div>
+            <div class="wire-ann">Bound by storage throughput, not CPU</div>
+          </div>
+        </div>
+      </div>
+
+      <p>Look at that <code>Buffers</code> line. Postgres touched <code>162,450</code> pages—more than 1.27 GB of data—only to return 412 rows. Most of those bytes were cold on disk (<code>read=161210</code>), evicting hot working pages out of the buffer pool for every other query on the box.</p>
+
+      <figure class="diagram">
+        <div class="fig-label"><span>Diagram 1</span><span>Heap Table Scan vs. B+Tree Index Lookup</span></div>
+        <svg viewBox="0 0 700 216" role="img" aria-label="Heap Table Scan vs. B+Tree Index Lookup">
+          <text x="12.0" y="22" font-family="var(--mono)" font-size="11.0" font-weight="700" fill="var(--rust-tx)">HEAP TABLE (NO INDEX)</text>
+          <rect x="12.0" y="34" width="324.0" height="48" rx="8" fill="var(--paper)" stroke="var(--g300)" stroke-width="1.5"/>
+          <text x="26.0" y="54" font-family="var(--mono)" font-size="12.0" font-weight="700" fill="var(--slate)">Page 0</text>
+          <text x="26.0" y="70" font-family="var(--sans)" font-size="11.5" fill="var(--g700)">Load 8 KB page, check 90 tuples</text>
+          <rect x="262.0" y="47.0" width="62.0" height="22" rx="11" fill="var(--paper)" stroke="var(--g300)"/>
+          <text x="293.0" y="62.0" text-anchor="middle" font-family="var(--mono)" font-size="10.5" font-weight="600" fill="var(--slate)">read</text>
+          <rect x="12.0" y="92" width="324.0" height="48" rx="8" fill="var(--paper)" stroke="var(--g300)" stroke-width="1.5"/>
+          <text x="26.0" y="112" font-family="var(--mono)" font-size="12.0" font-weight="700" fill="var(--slate)">Page 1..162,448</text>
+          <text x="26.0" y="128" font-family="var(--sans)" font-size="11.5" fill="var(--g700)">Stream 1.27 GB off SSD</text>
+          <rect x="262.0" y="105.0" width="62.0" height="22" rx="11" fill="var(--paper)" stroke="var(--g300)"/>
+          <text x="293.0" y="120.0" text-anchor="middle" font-family="var(--mono)" font-size="10.5" font-weight="600" fill="var(--slate)">O(N)</text>
+          <rect x="12.0" y="150" width="324.0" height="48" rx="8" fill="var(--paper)" stroke="var(--g300)" stroke-width="1.5"/>
+          <text x="26.0" y="170" font-family="var(--mono)" font-size="12.0" font-weight="700" fill="var(--slate)">Page 162,449</text>
+          <text x="26.0" y="186" font-family="var(--sans)" font-size="11.5" fill="var(--g700)">Evicts hot buffer pool pages</text>
+          <rect x="262.0" y="163.0" width="62.0" height="22" rx="11" fill="var(--paper)" stroke="var(--g300)"/>
+          <text x="293.0" y="178.0" text-anchor="middle" font-family="var(--mono)" font-size="10.5" font-weight="600" fill="var(--slate)">5.8 s</text>
+          <text x="364.0" y="22" font-family="var(--mono)" font-size="11.0" font-weight="700" fill="var(--olive-tx)">B+TREE INDEX</text>
+          <rect x="364.0" y="34" width="324.0" height="48" rx="8" fill="var(--paper)" stroke="var(--g300)" stroke-width="1.5"/>
+          <text x="378.0" y="54" font-family="var(--mono)" font-size="12.0" font-weight="700" fill="var(--slate)">Root Page</text>
+          <text x="378.0" y="70" font-family="var(--sans)" font-size="11.5" fill="var(--g700)">Binary search 500 keys</text>
+          <rect x="614.0" y="47.0" width="62.0" height="22" rx="11" fill="var(--paper)" stroke="var(--g300)"/>
+          <text x="645.0" y="62.0" text-anchor="middle" font-family="var(--mono)" font-size="10.5" font-weight="600" fill="var(--slate)">in RAM</text>
+          <rect x="364.0" y="92" width="324.0" height="48" rx="8" fill="var(--paper)" stroke="var(--g300)" stroke-width="1.5"/>
+          <text x="378.0" y="112" font-family="var(--mono)" font-size="12.0" font-weight="700" fill="var(--slate)">Internal Page</text>
+          <text x="378.0" y="128" font-family="var(--sans)" font-size="11.5" fill="var(--g700)">Pick one child page ID</text>
+          <rect x="614.0" y="105.0" width="62.0" height="22" rx="11" fill="var(--paper)" stroke="var(--g300)"/>
+          <text x="645.0" y="120.0" text-anchor="middle" font-family="var(--mono)" font-size="10.5" font-weight="600" fill="var(--slate)">in RAM</text>
+          <rect x="364.0" y="150" width="324.0" height="48" rx="8" fill="var(--paper)" stroke="var(--g300)" stroke-width="1.5"/>
+          <text x="378.0" y="170" font-family="var(--mono)" font-size="12.0" font-weight="700" fill="var(--slate)">Leaf + Heap</text>
+          <text x="378.0" y="186" font-family="var(--sans)" font-size="11.5" fill="var(--g700)">Follow TID to 1 heap page</text>
+          <rect x="605.1" y="163.0" width="70.9" height="22" rx="11" fill="var(--paper)" stroke="var(--g300)"/>
+          <text x="640.5" y="178.0" text-anchor="middle" font-family="var(--mono)" font-size="10.5" font-weight="600" fill="var(--slate)">O(log N)</text>
+        </svg>
+        <figcaption>An index replaces an O(N) scan of gigabytes with three 8 KB page reads.</figcaption>
+      </figure>
+    </section>
+
+    <section id="why-b-trees">
+      <div class="sec-kicker">02 · Why B+Trees</div>
+      <h2>Why Databases Don't Use Binary Trees on Disk</h2>
+
+      <p>If scanning is slow, why not keep the heap file sorted by <code>email</code> and run binary search? Because a sorted array breaks on writes: inserting <code>'alan@acme.io'</code> into the middle of a 10 GB file forces you to rewrite half the file to make room.</p>
+
+      <p>Then why not use an in-memory classic like a Red-Black binary search tree? Each node holds one key and two child pointers, so writes update a few pointers instead of shifting gigabytes.</p>
+
+      <p>On disk, a binary tree collapses under pointer-chasing latency. A balanced binary tree with 15 million keys is 24 levels deep (<code>log2(15,000,000) ≈ 24</code>). Reading one key requires 24 separate node lookups, and because each node sits in a different 8 KB page, you pay up to 24 random disk reads for a single user.</p>
+
+      <p>Databases fix this by matching the tree node to the <strong>hardware page size</strong>. Instead of packing 1 key and 2 children into a node, a <strong>B+Tree</strong> packs ~500 sorted keys and 501 child page pointers into one 8 KB page.</p>
+
+      <figure class="diagram">
+        <div class="fig-label"><span>Diagram 2</span><span>A 3-Level B+Tree Compresses 125 Million Keys Into 3 Hops</span></div>
+        <svg viewBox="0 0 700 250" role="img" aria-label="A 3-Level B+Tree Compresses 125 Million Keys Into 3 Hops">
+      <defs><marker id="d2-arr-clay" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M 0 1 L 10 5 L 0 9 z" fill="var(--clay)"/></marker><marker id="d2-arr-olive" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M 0 1 L 10 5 L 0 9 z" fill="var(--olive)"/></marker><marker id="d2-arr-slate" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M 0 1 L 10 5 L 0 9 z" fill="var(--slate)"/></marker></defs>
+          <rect x="10.0" y="18" width="200.0" height="196" rx="12" fill="var(--clay-bg)" stroke="var(--clay)" stroke-width="1.5"/>
+          <text x="110.0" y="42" text-anchor="middle" font-family="var(--mono)" font-size="10.5" font-weight="700" fill="var(--clay)">LEVEL 1 · ROOT PAGE</text>
+          <text x="110.0" y="62" text-anchor="middle" font-family="var(--serif)" font-size="16.0" fill="var(--slate)">1 Page (8 KB)</text>
+          <rect x="20.0" y="78" width="180.0" height="34" rx="6" fill="var(--paper)" stroke="var(--g200)"/>
+          <text x="110.0" y="99" text-anchor="middle" font-family="var(--sans)" font-size="11.5" fill="var(--g700)">~500 separator keys</text>
+          <rect x="20.0" y="120" width="180.0" height="34" rx="6" fill="var(--paper)" stroke="var(--g200)"/>
+          <text x="110.0" y="141" text-anchor="middle" font-family="var(--sans)" font-size="11.5" fill="var(--g700)">Pinned hot in RAM pool</text>
+          <rect x="20.0" y="162" width="180.0" height="36" rx="6" fill="var(--paper)" stroke="var(--g300)"/>
+          <text x="27.0" y="179" font-family="var(--mono)" font-size="10.5" fill="var(--slate)">[&lt; 'g' | &lt; 'n' | &gt;= 'n']</text>
+          <line x1="212.0" y1="84" x2="246.0" y2="84" stroke="var(--clay)" stroke-width="1.8" marker-end="url(#d2-arr-clay)"/>
+          <line x1="248.0" y1="124" x2="214.0" y2="124" stroke="var(--olive)" stroke-width="1.8" marker-end="url(#d2-arr-olive)"/>
+          <rect x="250.0" y="18" width="200.0" height="196" rx="12" fill="var(--g100)" stroke="var(--g300)" stroke-width="1.5"/>
+          <text x="350.0" y="42" text-anchor="middle" font-family="var(--mono)" font-size="10.5" font-weight="700" fill="var(--clay)">LEVEL 2 · INTERNAL</text>
+          <text x="350.0" y="62" text-anchor="middle" font-family="var(--serif)" font-size="16.0" fill="var(--slate)">~500 Pages (~4 MB)</text>
+          <rect x="260.0" y="78" width="180.0" height="34" rx="6" fill="var(--paper)" stroke="var(--g200)"/>
+          <text x="350.0" y="99" text-anchor="middle" font-family="var(--sans)" font-size="11.5" fill="var(--g700)">Points to ~500 leaf pages</text>
+          <rect x="260.0" y="120" width="180.0" height="34" rx="6" fill="var(--paper)" stroke="var(--g200)"/>
+          <text x="350.0" y="141" text-anchor="middle" font-family="var(--sans)" font-size="11.5" fill="var(--g700)">Binary search in CPU</text>
+          <rect x="260.0" y="162" width="180.0" height="34" rx="6" fill="var(--paper)" stroke="var(--g200)"/>
+          <text x="350.0" y="183" text-anchor="middle" font-family="var(--sans)" font-size="11.5" fill="var(--g700)">Usually warm in RAM</text>
+          <line x1="452.0" y1="84" x2="486.0" y2="84" stroke="var(--clay)" stroke-width="1.8" marker-end="url(#d2-arr-clay)"/>
+          <line x1="488.0" y1="124" x2="454.0" y2="124" stroke="var(--olive)" stroke-width="1.8" marker-end="url(#d2-arr-olive)"/>
+          <rect x="490.0" y="18" width="200.0" height="196" rx="12" fill="var(--olive-bg)" stroke="var(--olive)" stroke-width="1.5"/>
+          <text x="590.0" y="42" text-anchor="middle" font-family="var(--mono)" font-size="10.5" font-weight="700" fill="var(--olive-tx)">LEVEL 3 · LEAF PAGES</text>
+          <text x="590.0" y="62" text-anchor="middle" font-family="var(--serif)" font-size="14.5" fill="var(--slate)">~250,000 Pages (~2 GB)</text>
+          <rect x="500.0" y="78" width="180.0" height="34" rx="6" fill="var(--paper)" stroke="var(--g200)"/>
+          <text x="590.0" y="99" text-anchor="middle" font-family="var(--sans)" font-size="11.5" fill="var(--g700)">Sorted keys + TIDs</text>
+          <rect x="500.0" y="120" width="180.0" height="34" rx="6" fill="var(--paper)" stroke="var(--g200)"/>
+          <text x="590.0" y="141" text-anchor="middle" font-family="var(--sans)" font-size="11.5" fill="var(--g700)">Next/prev leaf links</text>
+          <rect x="500.0" y="162" width="180.0" height="34" rx="6" fill="var(--paper)" stroke="var(--g200)"/>
+          <text x="590.0" y="183" text-anchor="middle" font-family="var(--sans)" font-size="11.5" fill="var(--g700)">At most 1 cold page read</text>
+          <text x="350" y="238" text-anchor="middle" font-family="var(--sans)" font-size="12.0" fill="var(--g500)">Fanout ~500 means Level 1 + Level 2 (~4 MB total) stay pinned in the buffer pool.</text>
+        </svg>
+      </figure>
+
+      <p>With a fanout of 500, three levels address <code>500 × 500 × 500 = 125,000,000</code> keys. Four levels address 62.5 billion. Because the root and internal levels total only a few megabytes, the buffer pool keeps them pinned in RAM—dropping your disk read count per lookup from 24 to <strong>one</strong> leaf page plus the target heap page.</p>
+
+      <div class="note tip">
+        <div class="note-title">Why CPU Cache Loves Sorted Pages Too</div>
+        Binary searching 500 keys inside one 8 KB page touches contiguous L1/L2 CPU cache lines rather than chasing scattered pointers across RAM. One page layout solves both the SSD bottleneck and the CPU cache bottleneck together.
+      </div>
+    </section>
+
+    <section id="btree-internals">
+      <div class="sec-kicker">03 · Inside the Tree</div>
+      <h2>B-Tree vs. B+Tree and Page Splits</h2>
+
+      <p>Engineers say "B-Tree" in conversation, yet Postgres, MySQL InnoDB, SQLite, and SQL Server all run a <strong>B+Tree</strong>. The <code>+</code> changes two structural rules that govern range queries and writes.</p>
+
+      <p>In a textbook B-Tree, internal nodes store row values alongside keys. That shrinks how many keys fit on a page, increases tree height, and forces range queries (<code>BETWEEN '2026-01-01' AND '2026-02-01'</code>) to bounce up and down parent pointers.</p>
+
+      <p>In a B+Tree, internal nodes hold <strong>only routing keys and child page IDs</strong>. Every payload—either a heap pointer (<code>TID</code>) or the full row—lives in the leaf layer, and every leaf page carries <code>prev_page</code> and <code>next_page</code> pointers. A range scan descends once and walks sideways across linked leaf pages without climbing back up.</p>
+
+      <p>Writes pay the tax for keeping those leaves sorted. When an <code>INSERT</code> hits a full 8 KB leaf page, the engine triggers a <strong>page split</strong>.</p>
+
+      <figure class="diagram">
+        <div class="fig-label"><span>Diagram 3</span><span>What Happens on INSERT When a Leaf Page Overflows</span></div>
+        <svg viewBox="0 0 700 404" role="img" aria-label="What Happens on INSERT When a Leaf Page Overflows across Writer TX, Buffer Pool, Leaf Page 42, Parent Page 7">
+      <defs><marker id="d3-arr-slate" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M 0 1 L 10 5 L 0 9 z" fill="var(--slate)"/></marker><marker id="d3-arr-clay" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M 0 1 L 10 5 L 0 9 z" fill="var(--clay)"/></marker><marker id="d3-arr-olive" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M 0 1 L 10 5 L 0 9 z" fill="var(--olive)"/></marker><marker id="d3-arr-rust" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M 0 1 L 10 5 L 0 9 z" fill="var(--rust)"/></marker><marker id="d3-arr-sky" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M 0 1 L 10 5 L 0 9 z" fill="var(--sky)"/></marker></defs>
+          <rect x="16" y="10" width="124" height="34" rx="8" fill="var(--g100)" stroke="var(--g300)" stroke-width="1.5"/>
+          <text x="78" y="31" text-anchor="middle" font-family="var(--sans)" font-size="12.5" font-weight="600" fill="var(--slate)">Writer TX</text>
+          <line x1="78" y1="44" x2="78" y2="392" stroke="var(--g300)" stroke-width="1.5" stroke-dasharray="4 4"/>
+          <rect x="197" y="10" width="124" height="34" rx="8" fill="var(--sky-bg)" stroke="var(--sky)" stroke-width="1.5"/>
+          <text x="259" y="31" text-anchor="middle" font-family="var(--sans)" font-size="12.5" font-weight="600" fill="var(--slate)">Buffer Pool</text>
+          <line x1="259" y1="44" x2="259" y2="392" stroke="var(--g300)" stroke-width="1.5" stroke-dasharray="4 4"/>
+          <rect x="379" y="10" width="124" height="34" rx="8" fill="var(--clay-bg)" stroke="var(--clay)" stroke-width="1.5"/>
+          <text x="441" y="31" text-anchor="middle" font-family="var(--sans)" font-size="12.5" font-weight="600" fill="var(--slate)">Leaf Page 42</text>
+          <line x1="441" y1="44" x2="441" y2="392" stroke="var(--g300)" stroke-width="1.5" stroke-dasharray="4 4"/>
+          <rect x="560" y="10" width="124" height="34" rx="8" fill="var(--olive-bg)" stroke="var(--olive)" stroke-width="1.5"/>
+          <text x="622" y="31" text-anchor="middle" font-family="var(--sans)" font-size="12.5" font-weight="600" fill="var(--slate)">Parent Page 7</text>
+          <line x1="622" y1="44" x2="622" y2="392" stroke="var(--g300)" stroke-width="1.5" stroke-dasharray="4 4"/>
+          <line x1="80" y1="80" x2="253" y2="80" stroke="var(--clay)" stroke-width="1.8" marker-end="url(#d3-arr-clay)"/>
+          <rect x="84.4" y="60" width="168.1" height="16" rx="4" fill="var(--paper)" opacity="0.96"/>
+          <text x="168.5" y="72" text-anchor="middle" font-family="var(--mono)" font-size="10.5" fill="var(--slate)">INSERT k_481 -&gt; Leaf 42</text>
+          <line x1="261" y1="122" x2="435" y2="122" stroke="var(--sky)" stroke-width="1.8" marker-end="url(#d3-arr-sky)"/>
+          <rect x="289.1" y="102" width="121.8" height="16" rx="4" fill="var(--paper)" opacity="0.96"/>
+          <text x="350.0" y="114" text-anchor="middle" font-family="var(--mono)" font-size="10.5" fill="var(--slate)">Check free bytes</text>
+          <rect x="361.5" y="152" width="158.9" height="24" rx="12" fill="var(--rust-bg)" stroke="var(--rust)"/>
+          <text x="441.0" y="168" text-anchor="middle" font-family="var(--mono)" font-size="10.5" font-weight="600" fill="var(--rust-tx)">0 bytes free -&gt; SPLIT</text>
+          <line x1="439" y1="204" x2="265" y2="204" stroke="var(--rust)" stroke-width="1.8" marker-end="url(#d3-arr-rust)"/>
+          <rect x="262.6" y="184" width="174.8" height="16" rx="4" fill="var(--paper)" opacity="0.96"/>
+          <text x="350.0" y="196" text-anchor="middle" font-family="var(--mono)" font-size="10.5" fill="var(--rust-tx)">Alloc Leaf 99, split 50%</text>
+          <rect x="290.0" y="212" width="120.0" height="22" rx="11" fill="var(--olive-bg)" stroke="var(--olive)"/>
+          <text x="350.0" y="227" text-anchor="middle" font-family="var(--sans)" font-size="11" font-weight="600" fill="var(--olive-tx)">2 dirty pages</text>
+          <line x1="261" y1="274" x2="616" y2="274" stroke="var(--olive)" stroke-width="1.8" marker-end="url(#d3-arr-olive)"/>
+          <rect x="330.0" y="254" width="221.1" height="16" rx="4" fill="var(--paper)" opacity="0.96"/>
+          <text x="440.5" y="266" text-anchor="middle" font-family="var(--mono)" font-size="10.5" fill="var(--olive-tx)">Insert separator key -&gt; Leaf 99</text>
+          <line x1="620" y1="316" x2="84" y2="316" stroke="var(--olive)" stroke-width="1.8" marker-end="url(#d3-arr-olive)"/>
+          <rect x="226.2" y="296" width="247.5" height="16" rx="4" fill="var(--paper)" opacity="0.96"/>
+          <text x="350.0" y="308" text-anchor="middle" font-family="var(--mono)" font-size="10.5" fill="var(--olive-tx)">Write full-page WAL images + commit</text>
+          <rect x="290.0" y="324" width="120.0" height="22" rx="11" fill="var(--olive-bg)" stroke="var(--olive)"/>
+          <text x="350.0" y="339" text-anchor="middle" font-family="var(--sans)" font-size="11" font-weight="600" fill="var(--olive-tx)">Synced</text>
+        </svg>
+        <figcaption>Page splits double WAL traffic and leave half-empty pages behind.</figcaption>
+      </figure>
+
+      <p>That split behavior explains why primary key order makes or breaks write throughput at scale:</p>
+
+      <div class="pair-grid">
+        <div class="pair-card">
+          <div class="pair-head"><span>Random UUIDv4</span> vs <span>Monotonic UUIDv7 / BIGSERIAL</span></div>
+          <p>Random 128-bit keys scatter every <code>INSERT</code> across all 250,000 leaf pages. Pages get evicted before filling, turning sustained writes into random SSD reads plus constant mid-page splits that leave pages ~50–65% full.</p>
+          <p>Time-ordered keys (<code>UUIDv7</code> puts a millisecond timestamp in the top 48 bits; <code>BIGSERIAL</code> increments sequentially) append to the <strong>rightmost leaf page</strong>. That single page stays hot in RAM and fills cleanly to ~90% before splitting.</p>
+        </div>
+        <div class="pair-card">
+          <div class="pair-head"><span>Textbook B-Tree</span> vs <span>Database B+Tree</span></div>
+          <p>Internal nodes store values alongside keys, shrinking fanout per 8 KB page and forcing range scans to traverse up and down parent links.</p>
+          <p>Internal nodes store only routing keys. Leaves hold all payloads and form a doubly-linked list, maximizing fanout and making range scans sequential across leaves.</p>
+        </div>
+      </div>
+    </section>
+
+    <section id="covering-indexes">
+      <div class="sec-kicker">04 · The Second Hop</div>
+      <h2>Heap Fetches, Covering Indexes, and Clustered Tables</h2>
+
+      <p>You add <code>CREATE INDEX idx_orders_status ON orders (status)</code> and run a query returning 80,000 <code>'pending'</code> orders. You check <code>EXPLAIN</code>—and the planner ignores your index and runs a <code>Seq Scan</code> anyway.</p>
+
+      <p>The planner isn't broken; it is doing I/O math. In a <strong>non-clustered index</strong> (Postgres's default), the B+Tree leaf stores <code>(status, TID)</code> where <code>TID</code> is a 6-byte <code>(page_number, item_offset)</code> tuple pointer into the heap file.</p>
+
+      <p>Finding <code>'pending'</code> in the leaf layer is fast because identical keys sit side-by-side. Following 80,000 <code>TID</code> pointers back to scattered heap pages means jumping randomly across the whole table—often reading more pages than one sequential pass.</p>
+
+      <figure class="diagram">
+        <div class="fig-label"><span>Diagram 4</span><span>How the Query Planner Chooses Between Index Scan and Heap Fetch</span></div>
+        <svg viewBox="0 0 700 302" role="img" aria-label="How the Query Planner Chooses Between Index Scan and Heap Fetch">
+      <defs><marker id="d4-arr-slate" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M 0 1 L 10 5 L 0 9 z" fill="var(--slate)"/></marker><marker id="d4-arr-clay" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M 0 1 L 10 5 L 0 9 z" fill="var(--clay)"/></marker><marker id="d4-arr-olive" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M 0 1 L 10 5 L 0 9 z" fill="var(--olive)"/></marker></defs>
+          <text x="12" y="20" font-family="var(--mono)" font-size="10.5" font-weight="700" fill="var(--g500)">PLAN &amp; TREE DESCENT</text>
+          <rect x="12.0" y="30.0" width="212.0" height="84.0" rx="9" fill="var(--paper)" stroke="var(--g300)" stroke-width="1.5"/>
+          <text x="118.0" y="51.0" text-anchor="middle" font-family="var(--sans)" font-size="13.0" font-weight="600" fill="var(--slate)">SQL Query</text>
+          <text x="118.0" y="68.0" text-anchor="middle" font-family="var(--mono)" font-size="10.5" fill="var(--g500)">WHERE status = 'pending'</text>
+          <text x="118.0" y="88.0" text-anchor="middle" font-family="var(--sans)" font-size="10.0" fill="var(--g500)">selectivity est.</text>
+          <line x1="224.0" y1="72.0" x2="240.0" y2="72.0" stroke="var(--slate)" stroke-width="1.6" marker-end="url(#d4-arr-slate)"/>
+          <rect x="244.0" y="30.0" width="212.0" height="84.0" rx="9" fill="var(--clay-bg)" stroke="var(--clay)" stroke-width="1.5"/>
+          <text x="350.0" y="51.0" text-anchor="middle" font-family="var(--sans)" font-size="13.0" font-weight="600" fill="var(--slate)">Planner</text>
+          <text x="350.0" y="68.0" text-anchor="middle" font-family="var(--mono)" font-size="10.5" fill="var(--clay)">pg_statistic histograms</text>
+          <text x="350.0" y="88.0" text-anchor="middle" font-family="var(--sans)" font-size="10.0" fill="var(--g500)">&lt; 5% rows -&gt; Index</text>
+          <line x1="456.0" y1="72.0" x2="472.0" y2="72.0" stroke="var(--slate)" stroke-width="1.6" marker-end="url(#d4-arr-slate)"/>
+          <rect x="476.0" y="30.0" width="212.0" height="84.0" rx="9" fill="var(--g100)" stroke="var(--g300)" stroke-width="1.5"/>
+          <text x="582.0" y="51.0" text-anchor="middle" font-family="var(--sans)" font-size="13.0" font-weight="600" fill="var(--slate)">B+Tree Descent</text>
+          <text x="582.0" y="68.0" text-anchor="middle" font-family="var(--mono)" font-size="10.5" fill="var(--g500)">Root -&gt; Internal -&gt; Leaf</text>
+          <text x="582.0" y="88.0" text-anchor="middle" font-family="var(--sans)" font-size="10.0" fill="var(--g500)">sorted key slice</text>
+          <path d="M 582.0 114.0 L 582.0 140.0 L 220.0 140.0 L 220.0 154.0" fill="none" stroke="var(--clay)" stroke-width="1.8" marker-end="url(#d4-arr-clay)"/>
+          <text x="12" y="148" font-family="var(--mono)" font-size="10.5" font-weight="700" fill="var(--g500)">LEAF PAGE RESOLUTION</text>
+          <rect x="12" y="156" width="416" height="132" rx="12" fill="var(--g50)" stroke="var(--slate)" stroke-width="1.5"/>
+          <rect x="24.0" y="172.0" width="189.0" height="100.0" rx="9" fill="var(--olive-bg)" stroke="var(--olive)" stroke-width="1.5"/>
+          <text x="118.5" y="215.0" text-anchor="middle" font-family="var(--sans)" font-size="12.0" font-weight="600" fill="var(--slate)">Read Leaf Tuples</text>
+          <text x="118.5" y="246.0" text-anchor="middle" font-family="var(--sans)" font-size="10.0" fill="var(--olive-tx)">(key, TID) or INCLUDE cols</text>
+          <line x1="213.0" y1="222.0" x2="224.0" y2="222.0" stroke="var(--slate)" stroke-width="1.4" marker-end="url(#d4-arr-slate)"/>
+          <rect x="227.0" y="172.0" width="189.0" height="100.0" rx="9" fill="var(--paper)" stroke="var(--g300)" stroke-width="1.5"/>
+          <text x="321.5" y="193.0" text-anchor="middle" font-family="var(--sans)" font-size="12.0" font-weight="600" fill="var(--slate)">Visibility Map</text>
+          <text x="321.5" y="210.0" text-anchor="middle" font-family="var(--mono)" font-size="10.0" fill="var(--g500)">All rows visible to TX?</text>
+          <text x="321.5" y="230.0" text-anchor="middle" font-family="var(--sans)" font-size="10.0" fill="var(--g500)">1 bit per heap page</text>
+          <text x="462" y="148" font-family="var(--mono)" font-size="10.5" font-weight="700" fill="var(--g500)">TWO EXECUTION PATHS</text>
+          <rect x="462.0" y="156.0" width="226.0" height="61.0" rx="9" fill="var(--olive-bg)" stroke="var(--olive)" stroke-width="1.5"/>
+          <text x="575.0" y="182.2" text-anchor="middle" font-family="var(--sans)" font-size="12.0" font-weight="600" fill="var(--slate)">Index-Only Scan</text>
+          <text x="575.0" y="201.1" text-anchor="middle" font-family="var(--sans)" font-size="10.0" fill="var(--olive-tx)">Leaf + VM=1 -&gt; 0 heap I/O</text>
+          <line x1="428" y1="186.5" x2="458" y2="186.5" stroke="var(--slate)" stroke-width="1.6" marker-end="url(#d4-arr-slate)"/>
+          <rect x="462.0" y="227.0" width="226.0" height="61.0" rx="9" fill="var(--rust-bg)" stroke="var(--rust)" stroke-width="1.5"/>
+          <text x="575.0" y="253.2" text-anchor="middle" font-family="var(--sans)" font-size="12.0" font-weight="600" fill="var(--slate)">Index + Heap Fetch</text>
+          <text x="575.0" y="272.1" text-anchor="middle" font-family="var(--sans)" font-size="10.0" fill="var(--rust-tx)">Follow TID to heap page</text>
+          <line x1="428" y1="257.5" x2="458" y2="257.5" stroke="var(--slate)" stroke-width="1.6" marker-end="url(#d4-arr-slate)"/>
+        </svg>
+        <figcaption>Covering indexes + clean Visibility Map bits eliminate the expensive heap hop.</figcaption>
+      </figure>
+
+      <p>You can eliminate that second hop in two ways depending on your database engine:</p>
+
+      <div class="layers">
+        <div class="layer">
+          <div class="layer-name">Covering Indexes (INCLUDE)</div>
+          <div class="layer-role"><code>CREATE INDEX idx_orders_cover ON orders (tenant_id, status) INCLUDE (total_cents)</code> stores <code>total_cents</code> in the leaf payload without putting it in the sort key. Queries selecting only those columns run as an <strong>Index-Only Scan</strong> whenever <code>VACUUM</code> has marked the pages all-visible in the <strong>Visibility Map</strong>.</div>
+        </div>
+        <div class="layer">
+          <div class="layer-name">Clustered Indexes (InnoDB)</div>
+          <div class="layer-role">InnoDB has no separate heap file for the primary key. The primary key B+Tree leaf <em>is</em> the row itself, physically sorted by primary key; secondary indexes store <code>(secondary_key, primary_key)</code> instead of a <code>TID</code>.</div>
+        </div>
+      </div>
+
+      <div class="code-card">
+        <div class="code-head">
+          <span class="code-title">Postgres EXPLAIN (ANALYZE, BUFFERS) — Covering Index-Only Scan</span>
+          <button class="copy-btn" type="button" data-copy="EXPLAIN (ANALYZE, BUFFERS) SELECT status, total_cents FROM orders WHERE tenant_id = 42 AND status = 'paid';
+      Index Only Scan using idx_orders_cover on orders  (cost=0.43..14.80 rows=310 width=12)
+        Index Cond: ((tenant_id = 42) AND (status = 'paid'))
+        Heap Fetches: 0
+        Buffers: shared hit=5
+      Execution Time: 0.18 ms">Copy</button>
+        </div>
+        <div class="wire-body">
+          <div class="wire-row">
+            <div class="wire-code">EXPLAIN (ANALYZE, BUFFERS) SELECT status, total_cents FROM orders WHERE tenant_id = 42 AND status = 'paid';</div>
+            <div class="wire-ann">Covered query</div>
+          </div>
+          <div class="wire-row">
+            <div class="wire-code">Index Only Scan using idx_orders_cover on orders  (cost=0.43..14.80 rows=310 width=12)</div>
+            <div class="wire-ann">Satisfied from leaf pages</div>
+          </div>
+          <div class="wire-row">
+            <div class="wire-code">  Index Cond: ((tenant_id = 42) AND (status = 'paid'))</div>
+            <div class="wire-ann">Contiguous slice inside leaf layer</div>
+          </div>
+          <div class="wire-row">
+            <div class="wire-code">  Heap Fetches: 0</div>
+            <div class="wire-ann">Visibility Map confirmed all tuples visible; zero heap I/O</div>
+          </div>
+          <div class="wire-row">
+            <div class="wire-code">  Buffers: shared hit=5</div>
+            <div class="wire-ann">5 pages in RAM (~40 KB) instead of 162,450 pages</div>
+          </div>
+          <div class="wire-row">
+            <div class="wire-code">Execution Time: 0.18 ms</div>
+            <div class="wire-ann">32,000x faster than the unindexed scan</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="composite-indexes">
+      <div class="sec-kicker">05 · Column Order</div>
+      <h2>Composite Indexes and the Leftmost Prefix</h2>
+
+      <p>An index on <code>(tenant_id, created_at)</code> feels like two indexes glued together. Then a coworker runs <code>SELECT * FROM events WHERE created_at &gt; now() - interval '1 hour'</code> and gets a sequential scan.</p>
+
+      <p>Remember how keys sit inside a leaf page: <strong>lexicographically sorted</strong>. The tree sorts every entry first by <code>tenant_id</code>, and <em>only within identical <code>tenant_id</code> values</em> by <code>created_at</code>.</p>
+
+      <p>If you filter on <code>created_at</code> without constraining <code>tenant_id</code>, recent timestamps sit scattered inside thousands of different tenant buckets across the leaf layer. The engine cannot narrow to one contiguous slice, so it skips the index.</p>
+
+      <p>Even when you filter both columns, a range operator (<code>&gt;</code>, <code>&lt;</code>, <code>BETWEEN</code>) stops narrowing for any column <em>after</em> it. Putting <code>(created_at, tenant_id)</code> backwards lets Postgres jump to the time window, then forces it to scan every tenant inside that window.</p>
+
+      <div class="constraints">
+        <div class="c-card">
+          <div class="c-num">Rule 1</div>
+          <div class="c-name">Equality First, Range Last</div>
+          <p>Put <code>=</code> and <code>IN</code> columns on the left (<code>tenant_id, status</code>) and range predicates (<code>created_at &gt; ...</code>) on the right. Equality locks a prefix so the range stays contiguous.</p>
+        </div>
+        <div class="c-card">
+          <div class="c-num">Rule 2</div>
+          <div class="c-name">Leading Wildcards Break Order</div>
+          <p><code>WHERE email LIKE 'ada%'</code> uses the index because <code>'ada'</code> bounds the prefix. <code>WHERE email LIKE '%@acme.io'</code> cannot use a B+Tree because keys sort from character zero; use trigram <code>GIN</code> instead.</p>
+        </div>
+        <div class="c-card">
+          <div class="c-num">Rule 3</div>
+          <div class="c-name">Don't Wrap Indexed Columns</div>
+          <p><code>WHERE lower(email) = 'ada@acme.io'</code> disables a raw <code>(email)</code> index because the tree stores raw bytes. Build an expression index on <code>(lower(email))</code> to match the query AST.</p>
+        </div>
+        <div class="c-card">
+          <div class="c-num">Rule 4</div>
+          <div class="c-name">Free Pre-Sorted ORDER BY</div>
+          <p>An index on <code>(tenant_id, created_at DESC)</code> serves the newest 20 events without an in-memory <code>Sort</code> node. The leaf layer already stores them in <code>LIMIT 20</code> order.</p>
+        </div>
+      </div>
+
+      <div class="code-card">
+        <div class="code-head">
+          <span class="code-title">Creating Safe Production Indexes (Postgres)</span>
+          <button class="copy-btn" type="button" data-copy="-- Good: equality column first, range/sort column second, covering payload in leaf
+      CREATE INDEX CONCURRENTLY idx_events_tenant_time
+        ON events (tenant_id, created_at DESC)
+        INCLUDE (event_type);
+      
+      -- Expression index when queries normalize casing
+      CREATE INDEX CONCURRENTLY idx_users_email_lower
+        ON users (lower(email));">Copy</button>
+        </div>
+        <pre class="code-pre"><code>-- Good: equality column first, range/sort column second, covering payload in leaf
+      CREATE INDEX CONCURRENTLY idx_events_tenant_time
+        ON events (tenant_id, created_at DESC)
+        INCLUDE (event_type);
+      
+      -- Expression index when queries normalize casing
+      CREATE INDEX CONCURRENTLY idx_users_email_lower
+        ON users (lower(email));</code></pre>
+      </div>
+
+      <div class="note warn">
+        <div class="note-title">Never Run Plain CREATE INDEX on a Live Write Table</div>
+        A bare <code>CREATE INDEX</code> acquires a <code>SHARE</code> lock in Postgres, blocking every <code>INSERT</code>, <code>UPDATE</code>, and <code>DELETE</code> until the table finishes sorting. Always pass <code>CONCURRENTLY</code> in migrations so Postgres builds the tree in two non-blocking passes.
+      </div>
+    </section>
+
+    <section id="tradeoffs">
+      <div class="sec-kicker">06 · When Indexes Hurt</div>
+      <h2>Write Amplification, Bloat, and Other Trees</h2>
+
+      <p>If indexes make reads 30,000x faster, why not index every column? Because every index turns one logical row write into N+1 physical tree mutations.</p>
+
+      <p>Adding six indexes to <code>orders</code> means one <code>INSERT</code> mutates the heap page plus six B+Trees, dirties up to seven pages, and logs seven modifications to the Write-Ahead Log (WAL). Updating an indexed column breaks Postgres's Heap-Only Tuple (<code>HOT</code>) optimization—forcing new entries into every index on the table and leaving dead tuples for <code>VACUUM</code>.</p>
+
+      <figure class="diagram">
+        <div class="fig-label"><span>Diagram 5</span><span>Read I/O vs. Write Amplification Across Storage Paths</span></div>
+        <svg viewBox="0 0 700 248" role="img" aria-label="Read I/O vs. Write Amplification Across Storage Paths">
+          <text x="10" y="34" font-family="var(--mono)" font-size="12.0" font-weight="700" fill="var(--slate)">Seq Scan</text>
+          <text x="10" y="50" font-family="var(--sans)" font-size="11.0" fill="var(--g500)">0 indexes</text>
+          <rect x="138" y="14" width="552" height="44" rx="8" fill="var(--g50)" stroke="var(--rust)"/>
+          <rect x="148.0" y="22" width="88.9" height="28" rx="5" fill="var(--rust-bg)" stroke="var(--rust)"/>
+          <text x="192.4" y="40.5" text-anchor="middle" font-family="var(--mono)" font-size="11.0" fill="var(--rust-tx)">Heap P0</text>
+          <rect x="244.9" y="22" width="88.9" height="28" rx="5" fill="var(--rust-bg)" stroke="var(--rust)"/>
+          <text x="289.3" y="40.5" text-anchor="middle" font-family="var(--mono)" font-size="11.0" fill="var(--rust-tx)">Heap P1</text>
+          <rect x="341.8" y="22" width="165.1" height="28" rx="5" fill="var(--rust-bg)" stroke="var(--rust)"/>
+          <text x="424.3" y="40.5" text-anchor="middle" font-family="var(--mono)" font-size="11.0" fill="var(--rust-tx)">Heap P2..162K</text>
+          <rect x="514.9" y="22" width="165.1" height="28" rx="5" fill="var(--olive-bg)" stroke="var(--olive)" stroke-dasharray="4 2"/>
+          <text x="597.4" y="40.5" text-anchor="middle" font-family="var(--mono)" font-size="11.0" fill="var(--olive-tx)">1x write cost</text>
+          <text x="10" y="96" font-family="var(--mono)" font-size="12.0" font-weight="700" fill="var(--slate)">Index Scan</text>
+          <text x="10" y="112" font-family="var(--sans)" font-size="11.0" fill="var(--g500)">1 secondary B+Tree</text>
+          <rect x="138" y="76" width="552" height="68" rx="8" fill="var(--g50)" stroke="var(--clay)"/>
+          <text x="148" y="99.6" font-family="var(--mono)" font-size="10.0" fill="var(--g500)">Read</text>
+          <rect x="210.0" y="84" width="75.7" height="23" rx="5" fill="var(--g100)" stroke="var(--g300)"/>
+          <text x="247.8" y="99.2" text-anchor="middle" font-family="var(--mono)" font-size="10.5" fill="var(--slate)">Root</text>
+          <rect x="293.7" y="84" width="75.7" height="23" rx="5" fill="var(--clay-bg)" stroke="var(--clay)"/>
+          <text x="331.5" y="99.2" text-anchor="middle" font-family="var(--mono)" font-size="10.5" fill="var(--slate)">Leaf</text>
+          <rect x="377.3" y="84" width="302.7" height="23" rx="5" fill="var(--rust-bg)" stroke="var(--rust)"/>
+          <text x="528.7" y="99.2" text-anchor="middle" font-family="var(--mono)" font-size="10.5" font-weight="700" fill="var(--rust-tx)">Random Heap P841</text>
+          <text x="148" y="128.6" font-family="var(--mono)" font-size="10.0" fill="var(--g500)">Write</text>
+          <rect x="210.0" y="113" width="180.9" height="23" rx="5" fill="var(--g100)" stroke="var(--g300)"/>
+          <text x="300.4" y="128.2" text-anchor="middle" font-family="var(--mono)" font-size="10.5" fill="var(--slate)">Heap + WAL</text>
+          <rect x="398.9" y="113" width="180.9" height="23" rx="5" fill="var(--clay-bg)" stroke="var(--clay)"/>
+          <text x="489.3" y="128.2" text-anchor="middle" font-family="var(--mono)" font-size="10.5" fill="var(--slate)">Tree + WAL</text>
+          <text x="591.8" y="128.6" font-family="var(--sans)" font-size="11.0" font-weight="600" fill="var(--olive-tx)">2x page writes</text>
+          <text x="10" y="182" font-family="var(--mono)" font-size="12.0" font-weight="700" fill="var(--slate)">Covering + Write</text>
+          <text x="10" y="198" font-family="var(--sans)" font-size="11.0" fill="var(--g500)">6 B+Trees on table</text>
+          <rect x="138" y="162" width="552" height="68" rx="8" fill="var(--g50)" stroke="var(--olive)"/>
+          <text x="148" y="185.6" font-family="var(--mono)" font-size="10.0" fill="var(--g500)">Read</text>
+          <rect x="210.0" y="170" width="83.1" height="23" rx="5" fill="var(--g100)" stroke="var(--g300)"/>
+          <text x="251.6" y="185.2" text-anchor="middle" font-family="var(--mono)" font-size="10.5" fill="var(--slate)">Root</text>
+          <rect x="301.1" y="170" width="291.0" height="23" rx="5" fill="var(--olive-bg)" stroke="var(--olive)"/>
+          <text x="446.6" y="185.2" text-anchor="middle" font-family="var(--mono)" font-size="10.5" font-weight="700" fill="var(--olive-tx)">Leaf (INCLUDE)</text>
+          <text x="604.1" y="185.6" font-family="var(--sans)" font-size="11.0" font-weight="600" fill="var(--olive-tx)">0 heap reads</text>
+          <text x="148" y="214.6" font-family="var(--mono)" font-size="10.0" fill="var(--g500)">Write</text>
+          <rect x="210.0" y="199" width="42.0" height="23" rx="5" fill="var(--g100)" stroke="var(--g300)"/>
+          <text x="231.0" y="214.2" text-anchor="middle" font-family="var(--mono)" font-size="10.5" fill="var(--slate)">Heap</text>
+          <rect x="260.0" y="199" width="270.8" height="23" rx="5" fill="var(--rust-bg)" stroke="var(--rust)"/>
+          <text x="395.4" y="214.2" text-anchor="middle" font-family="var(--mono)" font-size="10.5" font-weight="700" fill="var(--rust-tx)">Idx 1..6 + 6x WAL + Splits</text>
+          <text x="542.8" y="214.6" font-family="var(--sans)" font-size="11.0" font-weight="600" fill="var(--olive-tx)">7x write amplification</text>
+        </svg>
+        <figcaption>Every extra B+Tree speeds up one read shape while multiplying work on every INSERT and UPDATE.</figcaption>
+      </figure>
+
+      <p>A B+Tree is the default workhorse, not the only index in the shed. When your workload breaks B+Tree assumptions, specialized structures beat it by orders of magnitude:</p>
+
+      <div class="table-wrap">
+        <table class="wide">
+          <thead><tr><th>Index Type</th><th>On-Disk Structure</th><th>Range Queries</th><th>Memory / Disk Size</th><th>When B+Tree Is the Wrong Tool</th></tr></thead>
+          <tbody>
+            <tr><td><strong>B+Tree</strong></td><td>Balanced ~500-way sorted pages</td><td><span class="badge b-yes">Yes</span></td><td><span class="badge b-mid">Medium</span></td><td>Default for <code>=</code>, <code>&lt;</code>, <code>&gt;</code>, <code>BETWEEN</code>, <code>ORDER BY</code></td></tr>
+            <tr><td><strong>Hash</strong></td><td>Bucketed hash slots</td><td><span class="badge b-no">No</span></td><td><span class="badge b-mid">Medium</span></td><td>Exact <code>=</code> on very long strings (URLs, tokens)</td></tr>
+            <tr><td><strong>GIN</strong></td><td>Inverted token posting lists</td><td><span class="badge b-no">No</span></td><td><span class="badge b-no">Large + slow writes</span></td><td><code>JSONB</code> containment, <code>TEXT[]</code> arrays, full-text search</td></tr>
+            <tr><td><strong>GiST</strong></td><td>Lossy bounding-box tree</td><td><span class="badge b-yes">Overlap</span></td><td><span class="badge b-mid">Medium</span></td><td>PostGIS coordinates, IP ranges, interval overlaps</td></tr>
+            <tr><td><strong>BRIN</strong></td><td>Min/max per 128-page range</td><td><span class="badge b-yes">Block scan</span></td><td><span class="badge b-yes">Tiny (KB vs GB)</span></td><td>Append-only time-series correlated with disk order</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <p>Look at <strong>BRIN</strong> (Block Range Index) in that bottom row. On a 500 GB append-only <code>logs</code> table where <code>created_at</code> rises with physical disk order, a B+Tree eats ~15 GB and splits pages on every batch insert. A BRIN index stores only min/max timestamps per 128 contiguous heap pages—shrinking 15 GB down to <strong>400 KB</strong> while skipping 99% of disk blocks.</p>
+
+      <p>Before adding your next index, check <code>pg_stat_user_indexes</code> in Postgres for <code>idx_scan</code> and index size. Drop indexes with <code>idx_scan = 0</code>, fold redundant prefixes like <code>(tenant_id)</code> into <code>(tenant_id, created_at)</code>, and keep your B+Tree footprint small enough for hot levels to stay in RAM.</p>
+    </section>
+    <footer class="endnote">
+      <span>Self-contained editorial guide &#183; zero external dependencies</span>
+      <button class="copy-btn" id="copyNotesBtn" type="button">Copy Mental-Model Cheat Sheet</button>
+    </footer>
+  </main>
+</div>
+
+<script type="application/json" id="cheat-sheet-data">["# Database Indexing & B-Trees — Mental Model", "- Databases read and write 8 KB pages, not individual rows.", "- A 500-way B+Tree holds 125M keys in 3 page hops; top levels stay pinned in RAM.", "- B+Trees link leaf pages horizontally for range scans and store TID pointers (or rows in clustered tables).", "- Secondary indexes trigger random heap I/O unless covered by INCLUDE columns (Index-Only Scan).", "- Composite index rule: equality predicates first, single range predicate last, leftmost prefix mandatory.", "- Every extra index multiplies write amplification (extra tree updates + WAL bytes + page splits)."]</script>
+<script>
+(function () {
+  /* Reading progress bar */
+  const progress = document.getElementById("progress");
+  function updateProgress() {
+    if (!progress) return;
+    const h = document.documentElement;
+    const max = h.scrollHeight - h.clientHeight;
+    progress.style.width = max > 0 ? Math.min(100, (window.scrollY / max) * 100) + "%" : "0%";
+  }
+  window.addEventListener("scroll", updateProgress, { passive: true });
+  window.addEventListener("resize", updateProgress);
+  updateProgress();
+
+  /* Active TOC section tracking */
+  const links = Array.from(document.querySelectorAll(".toc a"));
+  const sections = links
+    .map((a) => document.querySelector(a.getAttribute("href")))
+    .filter(Boolean);
+
+  if ("IntersectionObserver" in window && sections.length) {
+    const io = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (entry.isIntersecting) {
+            links.forEach((a) =>
+              a.classList.toggle("active", a.getAttribute("href") === "#" + entry.target.id)
+            );
+          }
+        }
+      },
+      { rootMargin: "-15% 0px -70% 0px" }
+    );
+    sections.forEach((sec) => io.observe(sec));
+  }
+
+  /* Light / Dark theme toggle */
+  const themeBtn = document.getElementById("themeBtn");
+  function applyTheme(theme) {
+    document.documentElement.setAttribute("data-theme", theme);
+    if (themeBtn) themeBtn.textContent = theme === "dark" ? "Light" : "Dark";
+  }
+
+  try {
+    const saved = localStorage.getItem("fpg-theme");
+    if (saved === "light" || saved === "dark") applyTheme(saved);
+  } catch (_) {}
+
+  if (themeBtn) {
+    themeBtn.addEventListener("click", () => {
+      const next = document.documentElement.getAttribute("data-theme") === "dark" ? "light" : "dark";
+      applyTheme(next);
+      try {
+        localStorage.setItem("fpg-theme", next);
+      } catch (_) {}
+    });
+  }
+
+  /* Clipboard helper with legacy fallback & rapid-click guard */
+  function copyText(btn, text) {
+    if (!btn.dataset.orig) btn.dataset.orig = btn.textContent;
+    function flash() {
+      btn.textContent = "\u2713 Copied";
+      btn.classList.add("copied");
+      clearTimeout(btn._t);
+      btn._t = setTimeout(() => {
+        btn.textContent = btn.dataset.orig;
+        btn.classList.remove("copied");
+      }, 1800);
+    }
+    if (navigator.clipboard && window.isSecureContext) {
+      navigator.clipboard.writeText(text).then(flash).catch(fallback);
+    } else {
+      fallback();
+    }
+    function fallback() {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      try {
+        document.execCommand("copy");
+        flash();
+      } catch (_) {}
+      document.body.removeChild(ta);
+    }
+  }
+
+  document.querySelectorAll("[data-copy]").forEach((btn) => {
+    btn.addEventListener("click", () => copyText(btn, btn.getAttribute("data-copy") || ""));
+  });
+
+  const copyNotesBtn = document.querySelector("#copyNotesBtn");
+  const cheatEl = document.querySelector("#cheat-sheet-data");
+  if (copyNotesBtn && cheatEl) {
+    let text = "";
+    try {
+      const parsed = JSON.parse(cheatEl.textContent || "[]");
+      text = Array.isArray(parsed) ? parsed.join("\n") : String(parsed || "");
+    } catch (_) {
+      text = "";
+    }
+    if (text) {
+      copyNotesBtn.addEventListener("click", () => copyText(copyNotesBtn, text));
+    }
+  }
+})();
+
+</script>
+</body>
+</html>
